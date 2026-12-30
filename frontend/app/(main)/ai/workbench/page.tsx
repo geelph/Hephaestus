@@ -5,6 +5,10 @@ import { formatWorkbenchText, localizeAssistantText, localizeBackendText, locali
 import { useProjectSessions, type ProjectSessionPage } from './use-project-sessions'
 import { sessionTitle } from './session-title'
 import { SESSION_GROUP_VISIBLE_LIMIT, sessionGroupPagination } from './session-pagination'
+import { WorkbenchModelSelector, modelValue } from './components/WorkbenchModelSelector'
+import { ReplyEvidence } from './components/ReplyEvidence'
+import { visibleStreamText, type Citation } from './evidence-citations'
+import { ToolOutput } from './components/ToolOutput'
 import { TokenUsage } from './components/TokenUsage'
 import { ProjectTokenUsage } from './components/ProjectTokenUsage'
 import { useRouter, useSearchParams } from 'next/navigation'
@@ -12,8 +16,9 @@ import { useRouter, useSearchParams } from 'next/navigation'
 import Image from 'next/image'
 import { Suspense, memo, type ChangeEvent, type ClipboardEvent, type KeyboardEvent, type ReactNode, type Ref, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { renderMarkdownHTML } from '@/lib/markdown'
-import { AlertTriangle, ArrowUp, ArrowUpRight, BrainCircuit, Check, ChevronDown, ChevronRight, CirclePause, Clock3, Copy, FileText, Folder, FolderOpen, GitBranch, Goal, Images, ListTodo, Loader2, MessageSquare, MessageSquarePlus, MessageSquareQuote, Monitor, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, RefreshCw, RotateCw, Search, SendHorizontal, ShieldBan, ShieldCheck, Square, SquareTerminal, Text, Trash2, UserRoundCog, Wrench, X, XCircle } from 'lucide-react'
+import { MarkdownContent } from '@/components/markdown-content'
+import { AlertTriangle, ArrowUp, ArrowUpRight, BrainCircuit, Check, ChevronDown, ChevronRight, CirclePause, Clock3, Copy, FileText, Folder, FolderOpen, GitBranch, Goal, Images, ListTodo, Loader2, MessageSquare, MessageSquarePlus, MessageSquareQuote, Monitor, MoreHorizontal, PanelLeft, PanelLeftOpen, Pencil, Plus, RefreshCw, RotateCw, Search, SendHorizontal, ShieldBan, ShieldCheck, Square, SquareTerminal, Text, Trash2, UserRoundCog, Wrench, X, XCircle } from 'lucide-react'
+import { SquarePaddingLeft } from '@/components/icons/square-padding-left'
 import toast from '@/lib/toast'
 import { copyToClipboard } from '@/lib/clipboard'
 import { getAIConfig, saveAIConfig } from '@/lib/api/ai-config'
@@ -143,7 +148,7 @@ type ComposerSnapshot = {
   mcpTools: CallableMCPTool[]
 }
 type SessionSideChatMessage = AIWorkbenchSideChatMessage & { id: string }
-type ThinkingActivity = { id?: string; eventType?: string; toolName?: string; title: string; detail?: string; rawDetail?: string; status?: string; type?: AIWorkbenchChatItem['type']; roundBoundary?: boolean; blockedMatch?: AIWorkbenchBlockedMatch | null; blockedPhase?: string; retry?: ModelRetryNotice }
+type ThinkingActivity = { id?: string; eventType?: string; toolName?: string; title: string; detail?: string; rawDetail?: string; inputSummary?: string; durationMs?: number; exitCode?: number; status?: string; type?: AIWorkbenchChatItem['type']; roundBoundary?: boolean; blockedMatch?: AIWorkbenchBlockedMatch | null; blockedPhase?: string; retry?: ModelRetryNotice }
 
 function displayText(value?: string | null) { return (value || '').trim() }
 function compactText(value?: string | null, max = 96) {
@@ -151,7 +156,7 @@ function compactText(value?: string | null, max = 96) {
   return text.length <= max ? text : `${text.slice(0, max - 1)}…`
 }
 function turnElementId(turnId: string) { return `ai-workbench-turn-${turnId}` }
-function modelValue(option?: AIWorkbenchModelOption | null) { return option ? `${option.providerId}::${option.model}` : '' }
+
 function splitModelValue(value: string) { const [providerId = '', model = ''] = value.split('::'); return { providerId, model } }
 function defaultWorkbenchModelValue(options: AIWorkbenchModelOption[]) {
   const available = (option: AIWorkbenchModelOption) => option.configured && option.enabled
@@ -235,12 +240,14 @@ function activityLabel(item: AIWorkbenchChatItem) {
     default: return compactText(item.label || item.description, 72)
   }
 }
-function activityDetail(item: AIWorkbenchChatItem): { text: string; raw?: string } {
+function activityDetail(item: AIWorkbenchChatItem): { text: string; raw?: string; exitCode?: number } {
   if (['reasoning', 'assistant_commentary'].includes(String(item.metadata?.eventType))) return { text: item.description || item.marker?.description || '' }
   const detail = item.tool?.errorMessage || item.tool?.outputSummary || item.tool?.inputSummary || item.marker?.description || item.description
-  if (item.type === 'tool') {
+  const status = activityStatus(item)
+  if (item.type === 'tool' && status && status !== 'blocked' && !activeStatuses.has(status)) {
     const outcome = displayNormaToolOutcome(detail)
-    if (outcome) return { text: outcome.text, raw: outcome.raw }
+    if (outcome) return outcome
+    if (detail) return { text: detail }
   }
   const title = activityLabel(item)
   const text = compactText(detail, 520)
@@ -256,11 +263,11 @@ function activityEntry(item: AIWorkbenchChatItem): ThinkingActivity | null {
   if (eventType === 'iteration') return null
   const title = activityLabel(item)
   if (!title) return null
-  const { text: detail, raw: rawDetail } = activityDetail(item)
+  const { text: detail, raw: rawDetail, exitCode } = activityDetail(item)
   const retry = eventType === 'model_retry'
     ? modelRetryNotice(item.marker?.description || item.description || detail, item.metadata?.attempt, item.metadata?.maxRetries)
     : null
-  return { id: item.id, eventType, toolName: item.tool?.name, title, detail, rawDetail, status: activityStatus(item), type: item.type, roundBoundary: item.metadata?.roundBoundary === true, blockedMatch: item.tool?.blockedMatch || null, blockedPhase: item.tool?.blockedPhase, retry: retry || undefined }
+  return { id: item.id, eventType, toolName: item.tool?.name, title, detail, rawDetail, exitCode, durationMs: item.tool?.durationMs, inputSummary: item.tool?.inputSummary, status: activityStatus(item), type: item.type, roundBoundary: item.metadata?.roundBoundary === true, blockedMatch: item.tool?.blockedMatch || null, blockedPhase: item.tool?.blockedPhase, retry: retry || undefined }
 }
 function getActivities(items?: AIWorkbenchChatItem[] | null) {
   const activities: ThinkingActivity[] = []
@@ -771,6 +778,14 @@ function ProjectGroup({ project, projects, sessionPage, onLoadSessions, moving, 
   )
 }
 
+function activityToolKind(activity: ThinkingActivity) {
+  const operation = (activity.toolName || activity.title).replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_:./-]+/g, ' ').toLowerCase()
+  if (/\b(image|images|screenshot|screenshots)\b|图片|图像|截图/.test(operation)) return 'image'
+  if (/\b(file|files|filesystem|directory|directories|folder|folders|patch)\b|文件|目录/.test(operation)) return 'file'
+  if (/\b(exec|execute|command|commands|shell|terminal|bash|powershell|python|script|scripts|stdin)\b|命令|终端|脚本/.test(operation)) return 'terminal'
+  return 'other'
+}
+
 function renderActivityStepIcon(activity: ThinkingActivity) {
   if (activity.eventType === 'reasoning') return <MessageSquare />
   if (activity.eventType === 'assistant_commentary') return <Text />
@@ -785,10 +800,10 @@ function renderActivityStepIcon(activity: ThinkingActivity) {
 
   // Prefer the actual operation name; old history may only carry a display label.
   // Never classify from detail text, which can mention unrelated files or commands.
-  const operation = (activity.toolName || activity.title).replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_:./-]+/g, ' ').toLowerCase()
-  if (/\b(image|images|screenshot|screenshots)\b|图片|图像|截图/.test(operation)) return <Images />
-  if (/\b(file|files|filesystem|directory|directories|folder|folders|patch)\b|文件|目录/.test(operation)) return <FileText />
-  if (/\b(exec|execute|command|commands|shell|terminal|bash|powershell|python|script|scripts|stdin)\b|命令|终端|脚本/.test(operation)) return <SquareTerminal />
+  const kind = activityToolKind(activity)
+  if (kind === 'image') return <Images />
+  if (kind === 'file') return <FileText />
+  if (kind === 'terminal') return <SquareTerminal />
   if (activity.type === 'tool' || activity.toolName || /工具/.test(activity.title)) return <Wrench />
   return <MessageSquare />
 }
@@ -868,20 +883,32 @@ const ActivityStep = memo(function ActivityStep({ activity, activeNode }: { acti
     </TraceCollapsible>
   }
   const terminalTool = activity.type === 'tool' && Boolean(status) && !activeStatuses.has(status)
-  const expandableTool = terminalTool && (Boolean(activity.detail) || Boolean(activity.rawDetail) || Boolean(activity.blockedMatch))
+  const expandableTool = terminalTool && (Boolean(activity.inputSummary) || Boolean(activity.detail) || Boolean(activity.rawDetail) || Boolean(activity.blockedMatch))
   const showInlineDetail = Boolean(activity.detail) && !terminalTool
+  const terminal = expandableTool && activityToolKind(activity) === 'terminal'
   if (expandableTool) {
     return <TraceCollapsible open={detailsOpen} onOpenChange={setDetailsOpen} className="min-w-0">
       <TraceCollapsibleTrigger className={cn('w-full', toneClass)} chevronClassName={inlineTraceChevronClass}>
         <TraceLine status={traceStatus} className={toneClass}>
           {icon}
           {title}
+          {activity.durationMs != null && activity.durationMs > 0 && <TraceDescription className="shrink-0 text-xs tabular-nums">
+            {activity.durationMs < 1000 ? `${activity.durationMs} ms` : formatDuration(activity.durationMs, l)}
+          </TraceDescription>}
         </TraceLine>
       </TraceCollapsibleTrigger>
       <TraceCollapsibleContent className="max-w-full">
         <div className="max-h-80 space-y-2 overflow-auto text-xs leading-5">
           {status === 'blocked' && activity.blockedMatch ? <BlockedRuleDetails match={activity.blockedMatch} phase={activity.blockedPhase} language={language} /> : null}
-          {activity.detail ? <div className="min-w-0 max-w-full whitespace-pre-wrap [overflow-wrap:anywhere]">{status === 'blocked' ? redactBlockedText(activity.detail, language, 900) : activity.detail}</div> : null}
+          {status === 'blocked' ? (
+            <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{redactBlockedText(activity.detail || '', language, 900)}</div>
+          ) : <>
+            {activity.inputSummary && activity.inputSummary !== activity.detail && <div className="whitespace-pre-wrap text-muted-foreground [overflow-wrap:anywhere]">{activity.inputSummary}</div>}
+            {detail && (terminal || /[\r\n]|^\s*(?:\{|\[)/.test(detail) || detail.length > 520
+              ? <ToolOutput text={detail} terminal={terminal} onCopy={text => copyMessageContent(text, l)} />
+              : <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{detail}</div>)}
+            {activity.exitCode != null && <div className="font-mono text-muted-foreground">{l.exitCode} {activity.exitCode}</div>}
+          </>}
           {activity.rawDetail && status !== 'blocked' ? <details className="group/raw mt-2 border-t border-border/60 pt-2">
             <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground [&::-webkit-details-marker]:hidden">
               <ChevronRight aria-hidden="true" className="h-3 w-3 shrink-0 transition-transform group-open/raw:rotate-90" />
@@ -905,6 +932,8 @@ const ActivityStep = memo(function ActivityStep({ activity, activeNode }: { acti
 }, (previous, next) => previous.activeNode === next.activeNode
   && previous.activity.id === next.activity.id && previous.activity.status === next.activity.status
   && previous.activity.title === next.activity.title && previous.activity.detail === next.activity.detail
+  && previous.activity.durationMs === next.activity.durationMs && previous.activity.exitCode === next.activity.exitCode
+  && previous.activity.inputSummary === next.activity.inputSummary
   && previous.activity.rawDetail === next.activity.rawDetail
   && previous.activity.eventType === next.activity.eventType && previous.activity.type === next.activity.type
   && previous.activity.roundBoundary === next.activity.roundBoundary
@@ -914,7 +943,7 @@ const ActivityStep = memo(function ActivityStep({ activity, activeNode }: { acti
   && previous.activity.blockedMatch === next.activity.blockedMatch)
 
 
-function ThinkingDisclosure({ totalTokens, run, activities, fallbackActive = false, fallbackLabel, completedGoal, stageMessages = [], onQuote }: { totalTokens?: number; run?: AIWorkbenchAgentRun | null; activities: ThinkingActivity[]; fallbackActive?: boolean; fallbackLabel?: string; completedGoal?: GoalRun | null; stageMessages?: TurnAssistantMessage[]; onQuote?: (quote: MessageQuote) => void }) {
+function ThinkingDisclosure({ totalTokens, run, activities, fallbackActive = false, fallbackLabel, completedGoal, stageMessages = [], onQuote, projectId, returnHref }: { totalTokens?: number; run?: AIWorkbenchAgentRun | null; activities: ThinkingActivity[]; fallbackActive?: boolean; fallbackLabel?: string; completedGoal?: GoalRun | null; stageMessages?: TurnAssistantMessage[]; onQuote?: (quote: MessageQuote) => void; projectId?: string; returnHref?: string }) {
   const { t } = useI18n()
   const l = t.aiWorkbench
   const active = !completedGoal && (runIsActive(run) || fallbackActive)
@@ -960,7 +989,7 @@ function ThinkingDisclosure({ totalTokens, run, activities, fallbackActive = fal
               return <ActivityStep key={activity.id || `activity-${Math.max(0, activities.length - visibleCount) + index}`} activity={activity} activeNode={activeNode} />
             })}
           </Trace>
-          {stageMessages.length ? <div className="mt-6 space-y-6">{stageMessages.map((message) => <AssistantMessage key={message.id} content={message.content} createdAt={message.createdAt} onQuote={onQuote ? () => onQuote({ content: message.content, role: 'assistant' }) : undefined} />)}</div> : null}
+          {stageMessages.length ? <div className="mt-6 space-y-6">{stageMessages.map((message) => <AssistantMessage sessionId={message.sessionId} citations={message.citations} key={message.id} content={message.content} createdAt={message.createdAt} onQuote={onQuote ? () => onQuote({ content: message.content, role: 'assistant' }) : undefined} projectId={projectId} returnHref={returnHref} />)}</div> : null}
         </div>
       </TraceCollapsibleContent>
     </TraceCollapsible>
@@ -991,10 +1020,11 @@ function MessageFooter({ content, createdAt, align, onEdit, onQuote, visible = t
   </div>
 }
 
-const MarkdownMessage = memo(function MarkdownMessage({ content, onMouseEnter }: { content: string; onMouseEnter?: () => void }) {
+const MarkdownMessage = memo(function MarkdownMessage({ content, projectId, returnHref, onMouseEnter, renderCitation }: { renderCitation?: (index: number) => ReactNode; content: string; projectId?: string; returnHref?: string; onMouseEnter?: () => void }) {
   const { t } = useI18n()
   const l = t.aiWorkbench
-  const html = useMemo(() => renderMarkdownHTML(content, { remoteImages: 'click', copyCodeLabel: l.copyCode, loadImageLabel: l.loadRemoteImage }), [content, l.copyCode, l.loadRemoteImage])
+  const citationSlots = Boolean(renderCitation)
+  const options = useMemo(() => ({ citationSlots, remoteImages: 'click' as const, copyCodeLabel: l.copyCode, loadImageLabel: l.loadRemoteImage }), [citationSlots, l.copyCode, l.loadRemoteImage])
   const handleClick = (event: React.MouseEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement
     const copyButton = target.closest<HTMLButtonElement>('[data-copy-code]')
@@ -1019,12 +1049,16 @@ const MarkdownMessage = memo(function MarkdownMessage({ content, onMouseEnter }:
       placeholder.replaceWith(image)
     }
   }
-  return <div
-    data-ai-message-quote="assistant"
+  return <MarkdownContent
+    renderCitation={renderCitation}
+    content={content}
+    projectId={projectId}
+    returnHref={returnHref}
+    options={options}
+    messageQuote="assistant"
     onMouseEnter={onMouseEnter}
-    onClick={handleClick}
+    onContentClick={handleClick}
     className="ai-markdown min-w-0 max-w-full [overflow-wrap:anywhere] text-sm leading-7 text-foreground [&_.markdown-table]:max-w-full [&_.markdown-table]:my-5 [&_.markdown-table]:overflow-x-auto [&_a]:text-primary [&_a]:underline-offset-4 hover:[&_a]:underline [&_blockquote]:my-4 [&_blockquote]:border-l-2 [&_blockquote]:border-border [&_blockquote]:pl-4 [&_blockquote]:text-muted-foreground [&_code]:rounded [&_code]:bg-muted/60 [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[0.92em] [&_h1]:mb-4 [&_h1]:mt-7 [&_h1]:text-2xl [&_h1]:font-semibold [&_h1]:leading-tight [&_h2]:mb-3 [&_h2]:mt-7 [&_h2]:text-xl [&_h2]:font-semibold [&_h2]:leading-tight [&_h3]:mb-2.5 [&_h3]:mt-6 [&_h3]:text-lg [&_h3]:font-semibold [&_h3]:leading-tight [&_h4]:mb-2 [&_h4]:mt-5 [&_h4]:text-base [&_h4]:font-semibold [&_h4]:leading-tight [&_hr]:my-6 [&_hr]:border-border/80 [&_li]:pl-1 [&_li]:leading-7 [&_ol]:my-3 [&_ol]:list-decimal [&_ol]:space-y-2 [&_ol]:pl-5 [&_p]:my-3 [&_p]:leading-7 [&_pre]:max-w-full [&_pre]:whitespace-pre [&_pre]:[overflow-wrap:normal] [&_pre]:my-4 [&_pre]:overflow-x-auto [&_pre]:rounded-lg [&_pre]:border [&_pre]:border-border/70 [&_pre]:bg-muted/30 [&_pre]:p-3 [&_pre]:text-xs [&_pre]:leading-6 [&_pre_code]:bg-transparent [&_pre_code]:p-0 [&_strong]:font-semibold [&_table]:w-full [&_table]:min-w-[560px] [&_table]:border-collapse [&_table]:text-sm [&_td]:border-b [&_td]:border-border/70 [&_td]:px-3 [&_td]:py-2 [&_td]:align-top [&_td]:leading-6 [&_th]:border-b [&_th]:border-border [&_th]:px-3 [&_th]:py-2 [&_th]:text-left [&_th]:font-semibold [&_ul]:my-3 [&_ul]:list-disc [&_ul]:space-y-2 [&_ul]:pl-5 first:[&_h1]:mt-0 first:[&_h2]:mt-0 first:[&_h3]:mt-0"
-    dangerouslySetInnerHTML={{ __html: html }}
   />
 })
 
@@ -1072,14 +1106,18 @@ function ReportAttachmentLink({ attachment, onDownload }: { attachment: ReportAt
   return <div className="mt-3 flex w-full items-center" data-slot="report-attachment"><button type="button" onClick={onDownload} className="inline-flex max-w-full items-center gap-2 rounded-md px-1 py-1 text-sm font-medium text-blue-600 transition-colors hover:bg-blue-500/10 hover:text-blue-700 hover:underline dark:text-blue-400 dark:hover:text-blue-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><FileText className="h-4 w-4 shrink-0" /><span className="truncate" title={attachment.name}>{attachment.name}</span></button></div>
 }
 
-function AssistantMessage({ content, createdAt, onQuote, reportAttachment, onDownloadReport }: { content: string; createdAt?: string | null; onQuote?: () => void; reportAttachment?: ReportAttachment; onDownloadReport?: () => void }) {
+function AssistantMessage({ sessionId, citations, content, createdAt, onQuote, reportAttachment, onDownloadReport, projectId, returnHref }: { sessionId?: string; citations?: Citation[]; content: string; createdAt?: string | null; onQuote?: () => void; reportAttachment?: ReportAttachment; onDownloadReport?: () => void; projectId?: string; returnHref?: string }) {
   const { language } = useI18n()
   const [toolsVisible, setToolsVisible] = useState(false)
   const displayContent = localizeAssistantText(content, language)
   return (
     <div className="flex justify-start">
       <div className="min-w-0 w-[92%] px-1" onMouseLeave={() => setToolsVisible(false)}>
-        <MarkdownMessage content={displayContent} onMouseEnter={() => setToolsVisible(true)} />
+        {(sessionId && citations?.length) || /\]\(https?:\/\//i.test(content) ? (
+          <ReplyEvidence sessionId={sessionId} content={content} citations={citations}>
+            {(text, renderCitation) => <MarkdownMessage content={localizeAssistantText(text, language)} renderCitation={renderCitation} projectId={projectId} returnHref={returnHref} onMouseEnter={() => setToolsVisible(true)} />}
+          </ReplyEvidence>
+        ) : <MarkdownMessage content={displayContent} projectId={projectId} returnHref={returnHref} onMouseEnter={() => setToolsVisible(true)} />}
         <MessageFooter content={displayContent} createdAt={createdAt} align="left" onQuote={onQuote} visible={toolsVisible} />
         {reportAttachment && onDownloadReport ? <ReportAttachmentLink attachment={reportAttachment} onDownload={onDownloadReport} /> : null}
       </div>
@@ -1087,7 +1125,7 @@ function AssistantMessage({ content, createdAt, onQuote, reportAttachment, onDow
   )
 }
 
-type TurnAssistantMessage = { id: string; content: string; createdAt: string }
+type TurnAssistantMessage = { sessionId?: string; citations?: Citation[]; id: string; content: string; createdAt: string }
 type LegacyTurn = { id: string; userContent: string; userCreatedAt?: string; assistantMessages: TurnAssistantMessage[] }
 type ConversationRow =
   | { kind: 'turn'; key: string; turn: AIWorkbenchConversationTurn }
@@ -1095,16 +1133,16 @@ type ConversationRow =
   | { kind: 'live'; key: string }
   | { kind: 'footer'; key: string }
 
-function LegacyMessageTurn({ id, userContent, userCreatedAt, assistantMessages, onQuote, reportAttachment, onDownloadReport }: { id: string; userContent: string; userCreatedAt?: string; assistantMessages: TurnAssistantMessage[]; onQuote: (quote: MessageQuote) => void; reportAttachment?: ReportAttachment; onDownloadReport?: () => void }) {
+function LegacyMessageTurn({ id, userContent, userCreatedAt, assistantMessages, onQuote, reportAttachment, onDownloadReport, projectId, returnHref }: { id: string; userContent: string; userCreatedAt?: string; assistantMessages: TurnAssistantMessage[]; onQuote: (quote: MessageQuote) => void; reportAttachment?: ReportAttachment; onDownloadReport?: () => void; projectId?: string; returnHref?: string }) {
   return (
     <div id={turnElementId(id)} data-ai-turn-id={id} className="scroll-mt-8 space-y-6">
       {userContent ? <UserMessage content={userContent} createdAt={userCreatedAt} onQuote={() => onQuote({ content: userContent, role: 'user' })} /> : null}
-      {assistantMessages.map((message, index) => <AssistantMessage key={message.id} content={message.content} createdAt={message.createdAt} onQuote={() => onQuote({ content: message.content, role: 'assistant' })} reportAttachment={index === assistantMessages.length - 1 ? reportAttachment : undefined} onDownloadReport={index === assistantMessages.length - 1 ? onDownloadReport : undefined} />)}
+      {assistantMessages.map((message, index) => <AssistantMessage key={message.id} content={message.content} createdAt={message.createdAt} onQuote={() => onQuote({ content: message.content, role: 'assistant' })} reportAttachment={index === assistantMessages.length - 1 ? reportAttachment : undefined} onDownloadReport={index === assistantMessages.length - 1 ? onDownloadReport : undefined} projectId={projectId} returnHref={returnHref} />)}
     </div>
   )
 }
 
-const ConversationTurn = memo(function ConversationTurn({ turn, sessionId, goalRun, sessionStatus, allowActive, fallbackLabel, editable, editing, editedContent, onEditStart, onEditChange, onEditCancel, onEditSubmit, onQuote, reportAttachment, onDownloadReport }: { turn: AIWorkbenchConversationTurn; sessionId?: string; goalRun?: GoalRun | null; sessionStatus?: string; allowActive: boolean; fallbackLabel?: string; editable: boolean; editing: boolean; editedContent: string; onEditStart: (turn: AIWorkbenchConversationTurn) => void; onEditChange: (value: string) => void; onEditCancel: () => void; onEditSubmit: () => void; onQuote: (quote: MessageQuote) => void; reportAttachment?: ReportAttachment; onDownloadReport?: () => void }) {
+const ConversationTurn = memo(function ConversationTurn({ turn, sessionId, goalRun, sessionStatus, allowActive, fallbackLabel, editable, editing, editedContent, onEditStart, onEditChange, onEditCancel, onEditSubmit, onQuote, reportAttachment, onDownloadReport, projectId, returnHref }: { turn: AIWorkbenchConversationTurn; sessionId?: string; goalRun?: GoalRun | null; sessionStatus?: string; allowActive: boolean; fallbackLabel?: string; editable: boolean; editing: boolean; editedContent: string; onEditStart: (turn: AIWorkbenchConversationTurn) => void; onEditChange: (value: string) => void; onEditCancel: () => void; onEditSubmit: () => void; onQuote: (quote: MessageQuote) => void; reportAttachment?: ReportAttachment; onDownloadReport?: () => void; projectId?: string; returnHref?: string }) {
   const { t } = useI18n()
   const l = t.aiWorkbench
   const userContent = turn.userMessageView?.content || turn.userMessage?.content || ''
@@ -1113,12 +1151,18 @@ const ConversationTurn = memo(function ConversationTurn({ turn, sessionId, goalR
   const userCreatedAt = turn.userMessage?.createdAt || turn.startedAt
   const assistantMessageViews = turn.assistantMessageViews || []
   const storedAssistantMessages = turn.assistantMessages || []
-  const assistantMessages = assistantMessageViews.length ? assistantMessageViews.map((message, index) => ({ id: `${turn.id}-assistant-view-${index}`, content: message.content, createdAt: storedAssistantMessages[index]?.createdAt || turn.updatedAt })) : storedAssistantMessages.map((message) => ({ id: message.id, content: message.content, createdAt: message.createdAt }))
+  const assistantMessages: TurnAssistantMessage[] = (assistantMessageViews.length ? assistantMessageViews : storedAssistantMessages).map((message, index) => ({
+    id: assistantMessageViews.length ? `${turn.id}-assistant-view-${index}` : storedAssistantMessages[index].id,
+    content: message.content,
+    createdAt: storedAssistantMessages[index]?.createdAt || turn.updatedAt,
+    sessionId,
+    citations: Array.isArray(message.metadata?.citations) ? message.metadata.citations : undefined,
+  }))
   const activities = turnActivities(turn, allowActive)
   const run = inferTurnRun(turn, activities, sessionStatus, allowActive)
   const goal = turn.goalRun || goalRun
   const presentation = goalTurnMessages(assistantMessages, goal)
-  return <div id={turnElementId(turn.id)} data-ai-turn-id={turn.id} className="scroll-mt-8 space-y-6"><div className="space-y-2" data-slot="user-message-with-references">{references.length ? <div className="ml-auto max-w-[92%]" data-slot="sent-asset-references"><AssetReferenceChips references={references} align="end" /></div> : null}{userContent ? editing ? <div className="ml-auto w-full max-w-[92%] space-y-2"><Textarea value={editedContent} onChange={(event) => onEditChange(event.target.value)} aria-label={l.editMessage} autoFocus className="min-h-24 rounded-2xl border-primary/30 bg-primary/5 text-sm leading-7" /><div className="flex justify-end gap-2"><Button type="button" size="sm" variant="ghost" onClick={onEditCancel}>{l.cancel}</Button><Button type="button" size="sm" onClick={onEditSubmit} disabled={!editedContent.trim() || allowActive}><SendHorizontal className="mr-1.5 h-3.5 w-3.5" />{l.send}</Button></div></div> : <UserMessage content={userContent} createdAt={userCreatedAt} onEdit={editable ? () => onEditStart(turn) : undefined} onQuote={() => onQuote({ content: userContent, role: 'user' })} /> : null}{imageCount > 0 && sessionId && turn.userMessage?.id ? <div className="ml-auto max-w-[92%]"><MessageImages sessionId={sessionId} messageId={turn.userMessage.id} count={imageCount} /></div> : null}</div>{run || presentation.completed ? <ThinkingDisclosure totalTokens={turn.totalTokens} run={run} activities={activities} fallbackLabel={fallbackLabel} completedGoal={presentation.completed ? goal : null} stageMessages={presentation.details} onQuote={onQuote} /> : null}{presentation.conclusions.map((message, index) => <AssistantMessage key={message.id} content={message.content} createdAt={message.createdAt} onQuote={() => onQuote({ content: message.content, role: 'assistant' })} reportAttachment={index === presentation.conclusions.length - 1 ? reportAttachment : undefined} onDownloadReport={index === presentation.conclusions.length - 1 ? onDownloadReport : undefined} />)}</div>
+  return <div id={turnElementId(turn.id)} data-ai-turn-id={turn.id} className="scroll-mt-8 space-y-6"><div className="space-y-2" data-slot="user-message-with-references">{references.length ? <div className="ml-auto max-w-[92%]" data-slot="sent-asset-references"><AssetReferenceChips references={references} align="end" /></div> : null}{userContent ? editing ? <div className="ml-auto w-full max-w-[92%] space-y-2"><Textarea value={editedContent} onChange={(event) => onEditChange(event.target.value)} aria-label={l.editMessage} autoFocus className="min-h-24 rounded-2xl border-primary/30 bg-primary/5 text-sm leading-7" /><div className="flex justify-end gap-2"><Button type="button" size="sm" variant="ghost" onClick={onEditCancel}>{l.cancel}</Button><Button type="button" size="sm" onClick={onEditSubmit} disabled={!editedContent.trim() || allowActive}><SendHorizontal className="mr-1.5 h-3.5 w-3.5" />{l.send}</Button></div></div> : <UserMessage content={userContent} createdAt={userCreatedAt} onEdit={editable ? () => onEditStart(turn) : undefined} onQuote={() => onQuote({ content: userContent, role: 'user' })} /> : null}{imageCount > 0 && sessionId && turn.userMessage?.id ? <div className="ml-auto max-w-[92%]"><MessageImages sessionId={sessionId} messageId={turn.userMessage.id} count={imageCount} /></div> : null}</div>{run || presentation.completed ? <ThinkingDisclosure totalTokens={turn.totalTokens} run={run} activities={activities} fallbackLabel={fallbackLabel} completedGoal={presentation.completed ? goal : null} stageMessages={presentation.details} onQuote={onQuote} projectId={projectId} returnHref={returnHref} /> : null}{presentation.conclusions.map((message, index) => <AssistantMessage sessionId={message.sessionId} citations={message.citations} key={message.id} content={message.content} createdAt={message.createdAt} onQuote={() => onQuote({ content: message.content, role: 'assistant' })} reportAttachment={index === presentation.conclusions.length - 1 ? reportAttachment : undefined} onDownloadReport={index === presentation.conclusions.length - 1 ? onDownloadReport : undefined} projectId={projectId} returnHref={returnHref} />)}</div>
 })
 
 const bottomAnchorThreshold = 96
@@ -1131,6 +1175,8 @@ const ConversationStream = memo(function ConversationStream({ session, liveAssis
   const { t } = useI18n()
   const l = t.aiWorkbench
   const deferredLiveText = useDeferredValue(liveAssistantText)
+  const referenceProjectId = session?.task.projectId || session?.project?.id
+  const referenceReturnHref = session ? `/ai/workbench?session=${encodeURIComponent(session.task.id)}` : undefined
   const scrollHostRef = useRef<HTMLDivElement | null>(null)
   const atBottomRef = useRef(true)
   const lastScrollTopRef = useRef(0)
@@ -1571,16 +1617,16 @@ const ConversationStream = memo(function ConversationStream({ session, liveAssis
             if (row.kind === 'turn') {
               const index = turns.indexOf(row.turn)
               const latest = index === latestTurnIndex
-              content = <ConversationTurn turn={row.turn} sessionId={session.task.id} goalRun={latest && session.goalRun?.mode === 'goal' ? session.goalRun : null} sessionStatus={latest ? sessionStatus : undefined} allowActive={working && latest} fallbackLabel={latest && working && ['queued', 'cancelling'].includes(displayText(sessionStatus).toLowerCase()) ? (session.currentActivity?.label || session.agentState?.currentActivity?.label) : undefined} editable={latest && Boolean(row.turn.userMessage?.id) && !working && !session.task.planRunId} editing={editingMessageId === row.turn.userMessage?.id} editedContent={editedContent} onEditStart={onEditStart} onEditChange={onEditChange} onEditCancel={onEditCancel} onEditSubmit={onEditSubmit} onQuote={onQuote} reportAttachment={latest ? session.reportPreview?.attachment : undefined} onDownloadReport={latest ? onDownloadReport : undefined} />
+              content = <ConversationTurn turn={row.turn} sessionId={session.task.id} goalRun={latest && session.goalRun?.mode === 'goal' ? session.goalRun : null} sessionStatus={latest ? sessionStatus : undefined} allowActive={working && latest} fallbackLabel={latest && working && ['queued', 'cancelling'].includes(displayText(sessionStatus).toLowerCase()) ? (session.currentActivity?.label || session.agentState?.currentActivity?.label) : undefined} editable={latest && Boolean(row.turn.userMessage?.id) && !working && !session.task.planRunId} editing={editingMessageId === row.turn.userMessage?.id} editedContent={editedContent} onEditStart={onEditStart} onEditChange={onEditChange} onEditCancel={onEditCancel} onEditSubmit={onEditSubmit} onQuote={onQuote} reportAttachment={latest ? session.reportPreview?.attachment : undefined} onDownloadReport={latest ? onDownloadReport : undefined} projectId={referenceProjectId} returnHref={referenceReturnHref} />
             } else if (row.kind === 'legacy') {
               const index = legacyTurns.indexOf(row.turn)
-              content = <LegacyMessageTurn id={row.turn.id} userContent={row.turn.userContent} userCreatedAt={row.turn.userCreatedAt} assistantMessages={row.turn.assistantMessages} onQuote={onQuote} reportAttachment={index === legacyTurns.length - 1 ? session.reportPreview?.attachment : undefined} onDownloadReport={index === legacyTurns.length - 1 ? onDownloadReport : undefined} />
+              content = <LegacyMessageTurn id={row.turn.id} userContent={row.turn.userContent} userCreatedAt={row.turn.userCreatedAt} assistantMessages={row.turn.assistantMessages} onQuote={onQuote} reportAttachment={index === legacyTurns.length - 1 ? session.reportPreview?.attachment : undefined} onDownloadReport={index === legacyTurns.length - 1 ? onDownloadReport : undefined} projectId={referenceProjectId} returnHref={referenceReturnHref} />
             } else if (row.kind === 'live') {
-              content = <AssistantMessage content={deferredLiveText} createdAt={new Date().toISOString()} onQuote={() => onQuote({ content: deferredLiveText, role: 'assistant' })} />
+              content = <AssistantMessage content={deferredLiveText} createdAt={new Date().toISOString()} onQuote={() => onQuote({ content: deferredLiveText, role: 'assistant' })} projectId={referenceProjectId} returnHref={referenceReturnHref} />
             } else {
               content = <div className="space-y-6">
                 {apiCoverage && apiCoverage.total > 0 ? <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-xl border border-border/70 bg-muted/20 px-4 py-3 text-xs text-muted-foreground"><span className="font-medium text-foreground">{l.apiCoverage}</span><span>{l.candidates}{' '}{apiCoverage.total}</span><span>{l.testedEvidence}{' '}{apiCoverage.tested}</span><span>{l.planBlocked}{' '}{apiCoverage.blocked}</span><span>{l.pending}{' '}{apiCoverage.pending}</span></div> : null}
-                {working && !hasActiveTurn ? <ThinkingDisclosure totalTokens={turns.at(-1)?.totalTokens} run={session.agentState?.activeRun} activities={getActivities(session.chatItems)} fallbackActive fallbackLabel={session.currentActivity?.label || session.agentState?.currentActivity?.label} /> : null}
+                {working && !hasActiveTurn ? <ThinkingDisclosure totalTokens={turns.at(-1)?.totalTokens} run={session.agentState?.activeRun} activities={getActivities(session.chatItems)} fallbackActive fallbackLabel={session.currentActivity?.label || session.agentState?.currentActivity?.label} projectId={referenceProjectId} returnHref={referenceReturnHref} /> : null}
               </div>
             }
             return <div key={item.key} data-index={item.index} ref={rowVirtualizer.measureElement} className="absolute left-0 top-0 w-full scroll-mt-8 pb-6" style={{ transform: `translateY(${item.start - listOffset}px)` }}>{content}</div>
@@ -1673,11 +1719,6 @@ function CompoundComposer({ composerRef, bootstrap, projects, selectedProjectId,
   const [editingQuote, setEditingQuote] = useState(false)
   const [quoteDraft, setQuoteDraft] = useState(quote?.content || '')
   const models = bootstrap?.modelOptions.options || []
-  // Phones cannot show the desktop provider · model label, so the trigger
-  // carries the model name alone and the provider stays in the list.
-  const selectedModelOption = models.find((option) => modelValue(option) === selectedModel)
-  const selectedModelLabel = selectedModelOption ? [selectedModelOption.providerName, selectedModelOption.model].filter(Boolean).join(' · ') : l.selectModel
-  const mobileModelLabel = selectedModelOption?.model || l.selectModel
   useEffect(() => {
     setEditingQuote(false)
     setQuoteDraft(quote?.content || '')
@@ -1762,7 +1803,8 @@ function CompoundComposer({ composerRef, bootstrap, projects, selectedProjectId,
       {referenceTask ? <AssetReferencePicker inline initialTask={referenceTask} open onOpenChange={(open) => { if (!open) { dismissCommands(); focusComposer() } }} onSelect={(reference) => { onAssetReferencesChange([...assetReferences, reference]); consumeCommand() }} /> : <ComposerCommandMenu key={`${command.kind}:${command.start}:${command.query}`} ref={commandMenuRef} command={command} onMode={chooseMode} onTask={setReferenceTask} tools={toolCatalog} toolError={toolCatalogError} onTool={chooseTool} onReloadTools={() => { setToolCatalog(null); setToolCatalogError(''); setToolCatalogRevision(revision => revision + 1) }} onDismiss={dismissCommands} />}
     </div> : null}
     <div data-slot="ai-workbench-composer-shell" className="relative z-10 max-h-[calc(var(--app-viewport-height,100dvh)-10rem)] overflow-y-auto overscroll-contain md:max-h-none md:overflow-visible pointer-events-auto mx-auto w-full max-w-none rounded-2xl border border-[var(--input-panel-border)] bg-[var(--input-panel-bg)] p-2.5 shadow-[0_18px_54px_rgba(0,0,0,0.28)] backdrop-blur-xl md:p-3">
-    {quote ? <div className="group relative mb-2 inline-flex px-1">
+    {quote || mcpTools.length || assetReferences.length || attachments.length ? <div className="mb-1 flex flex-wrap items-center gap-2 px-1">
+    {quote ? <div className="group relative inline-flex">
       <HoverCard openDelay={120} closeDelay={100}>
         <HoverCardTrigger asChild>
           <button type="button" aria-label={l.viewQuote} className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-[var(--input-panel-action-border)] px-2 pr-8 text-xs text-muted-foreground transition-colors hover:bg-[var(--input-panel-action-bg-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
@@ -1784,12 +1826,25 @@ function CompoundComposer({ composerRef, bootstrap, projects, selectedProjectId,
       </HoverCard>
       <Button type="button" size="icon" variant="ghost" className="pointer-events-none absolute right-1 top-1/2 h-6 w-6 -translate-y-1/2 rounded-full border border-[var(--input-panel-action-border)] text-muted-foreground opacity-0 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100" aria-label={l.removeQuote} onClick={onQuoteRemove}><X className="h-3.5 w-3.5" /></Button>
     </div> : null}
-    {mcpTools.length ? <div data-slot="composer-mcp-tools" aria-label={t.mcpComposer.selected} className="mb-2 flex flex-wrap gap-2 px-1">{mcpTools.map(tool => {
+    {mcpTools.length ? <div data-slot="composer-mcp-tools" aria-label={t.mcpComposer.selected} className="flex min-w-0 flex-wrap gap-2">{mcpTools.map(tool => {
       const title = mcpToolTitle(tool, t.mcpConnections.capabilityLabels)
       return <span key={tool.name} className="inline-flex max-w-full items-center gap-1.5 rounded-xl border border-[var(--input-panel-action-border)] bg-[var(--input-panel-action-bg)] py-1 pl-2.5 pr-1 text-xs text-muted-foreground"><Wrench aria-hidden="true" className="h-3.5 w-3.5 shrink-0" /><span className="min-w-0 truncate" title={tool.name}>{title}{tool.sourceName ? ` · ${tool.sourceName}` : ''}</span><Button type="button" size="icon" variant="ghost" className="h-6 w-6 shrink-0 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={formatWorkbenchText(t.mcpComposer.remove, { name: title })} onClick={() => onMCPToolsChange(mcpTools.filter(selected => selected.name !== tool.name))}><X aria-hidden="true" className="h-3.5 w-3.5" /></Button></span>
     })}</div> : null}
-    {assetReferences.length ? <div className="mb-2 px-1"><AssetReferenceChips references={assetReferences} onRemove={(index) => onAssetReferencesChange(assetReferences.filter((_, i) => i !== index))} /></div> : null}
-    {attachments.length ? <div className="mb-2 flex flex-wrap gap-2 px-1 pt-1">{attachments.map((attachment) => <div key={attachment.id} className="group relative flex h-16 min-w-16 max-w-48 items-center gap-2 overflow-hidden rounded-lg border border-[var(--input-panel-action-border)] bg-[var(--input-panel-action-bg)] pr-2">{attachment.type.startsWith('image/') ? <Image src={attachment.dataUrl} alt={attachment.name} width={64} height={64} unoptimized className="h-16 w-16 object-cover" /> : <div className="flex h-16 w-12 shrink-0 items-center justify-center bg-[var(--input-panel-action-bg)]"><FileText className="h-5 w-5 text-muted-foreground" /></div>}{!attachment.type.startsWith('image/') ? <span className="truncate text-xs text-foreground">{attachment.name}</span> : null}<button type="button" aria-label={formatWorkbenchText(l.removeAttachment, { name: attachment.name })} onClick={() => onAttachmentsChange(attachments.filter((item) => item.id !== attachment.id))} className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-background/90 text-foreground shadow-sm hover:bg-background"><X className="h-3 w-3" /></button></div>)}</div> : null}
+    {assetReferences.length ? <div className="min-w-0"><AssetReferenceChips references={assetReferences} onRemove={(index) => onAssetReferencesChange(assetReferences.filter((_, i) => i !== index))} /></div> : null}
+    {attachments.map((attachment, index) => (
+      <span key={attachment.id} className="inline-flex h-8 min-w-0 max-w-48 items-center gap-1.5 rounded-xl border border-[var(--input-panel-action-border)] bg-[var(--input-panel-action-bg)] px-1 text-xs">
+        {attachment.type.startsWith('image/')
+          ? <Image src={attachment.dataUrl} alt="" width={24} height={24} unoptimized className="size-6 shrink-0 rounded-lg object-cover" />
+          : <FileText className="ml-1 size-3.5 shrink-0 text-muted-foreground" />}
+        <span title={attachment.name} className="truncate">{attachment.name}</span>
+        <Button type="button" size="icon" variant="ghost" className="size-6 shrink-0 rounded-full text-muted-foreground"
+          aria-label={formatWorkbenchText(l.removeAttachment, { name: attachment.name })}
+          onClick={() => onAttachmentsChange(attachments.filter((_, i) => i !== index))}>
+          <X className="size-3.5" />
+        </Button>
+      </span>
+    ))}
+    </div> : null}
     <Textarea ref={textareaRef} data-slot="ai-workbench-composer-textarea" value={value} onChange={(event) => {
       const next = event.target.value
       onChange(next)
@@ -1798,13 +1853,13 @@ function CompoundComposer({ composerRef, bootstrap, projects, selectedProjectId,
     }} onCompositionEnd={(event) => updateCommand(event.currentTarget.value, event.currentTarget.selectionStart)} onClick={(event) => updateCommand(event.currentTarget.value, event.currentTarget.selectionStart)} onKeyUp={(event) => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) updateCommand(event.currentTarget.value, event.currentTarget.selectionStart) }} aria-haspopup="listbox" aria-controls={command && !referenceTask ? 'ai-composer-command-list' : undefined} aria-expanded={Boolean(command && !referenceTask)} onPaste={handlePaste} onKeyDown={handleKeyDown} disabled={disabled} placeholder={placeholder} aria-label={placeholder} className="h-11 min-h-11 max-h-11 md:h-24 md:min-h-24 md:max-h-24 resize-none overflow-y-auto border-0 !bg-transparent px-2 py-2 text-base md:text-[15px] leading-6 shadow-none focus-visible:ring-0" />
     <div data-slot="ai-workbench-composer-footer" className="mt-0.5 flex flex-wrap items-center gap-1 bg-transparent md:mt-1"><input ref={fileInputRef} type="file" multiple className="hidden" onChange={handleFileChange} /><Tooltip><TooltipTrigger asChild><Button type="button" size="icon" variant="ghost" onClick={() => fileInputRef.current?.click()} disabled={disabled || attachments.length >= 6} className="h-11 w-11 md:h-9 md:w-9 rounded-lg hover:bg-[var(--input-panel-action-bg-hover)]" aria-label={l.addAttachment}><Plus className="h-4 w-4" /></Button></TooltipTrigger><TooltipContent>{l.attachmentHint}</TooltipContent></Tooltip>
     {goalMode !== 'chat' ? <><span aria-hidden="true" className="mx-1 h-4 w-px shrink-0 bg-border" /><Tooltip><TooltipTrigger asChild><Button type="button" variant="ghost" disabled={disabled} data-slot="goal-mode-chip" aria-label={language === 'zh' ? '移除目标模式' : 'Remove goal mode'} onClick={() => { onGoalModeChange('chat'); focusComposer() }} className="group h-8 gap-2 rounded-full border-0 bg-transparent px-2.5 text-sm font-normal text-muted-foreground shadow-none hover:bg-muted/60 hover:text-muted-foreground focus-visible:bg-muted/60"><span aria-hidden="true" className="relative size-[18px] shrink-0"><Goal data-slot="goal-mode-icon" className="absolute inset-0 size-[18px] transition-opacity group-hover:opacity-0 group-focus-visible:opacity-0 [@media(hover:none)]:opacity-0" /><XCircle data-slot="goal-mode-remove" className="absolute inset-0 size-[18px] fill-current opacity-0 transition-opacity [&_path]:stroke-[var(--input-panel-bg)] group-hover:opacity-100 group-focus-visible:opacity-100 [@media(hover:none)]:opacity-100" /></span><span>{language === 'zh' ? '目标' : 'Goal'}</span></Button></TooltipTrigger><TooltipContent side="top" sideOffset={8} className="rounded-xl px-3 py-2 text-sm font-semibold [&_[data-slot=tooltip-arrow]]:hidden">{language === 'zh' ? '明确目标' : 'Define a goal'}</TooltipContent></Tooltip></> : null}<div className="min-w-0 flex-1" />
-      <Select value={selectedModel} onValueChange={onModelChange} disabled={disabled || working}><SelectTrigger data-slot="ai-workbench-model-trigger" aria-label={selectedModelOption ? `${l.selectModel}: ${selectedModelLabel}` : l.selectModel} className="flex h-9 w-auto min-w-0 max-w-[calc(100%_-_6.5rem)] justify-start gap-1.5 rounded-lg border-0 !bg-transparent px-2 text-xs shadow-none hover:!bg-[var(--input-panel-action-bg-hover)] focus:ring-0 md:h-9 md:min-w-[180px] md:max-w-[260px] md:gap-2 md:px-2"><span className="min-w-0 truncate md:hidden">{mobileModelLabel}</span><span className={cn('hidden min-w-0 truncate md:inline', !selectedModelOption && 'text-muted-foreground')}>{selectedModelLabel}</span></SelectTrigger><SelectContent align="end">{models.map((model) => { const value = modelValue(model); return <SelectItem key={value} value={value} disabled={!model.configured || !model.enabled}>{model.providerName} · {model.model}</SelectItem> })}</SelectContent></Select>
+      <WorkbenchModelSelector options={models} value={selectedModel} onChange={onModelChange} disabled={disabled || working} />
       <Button type="button" size="icon" variant="ghost" onClick={showStop ? onStop : onSubmit} disabled={showStop ? stopping : sendBlocked || !canSubmit} aria-label={showStop ? l.stopExecution : working ? l.queueSend : l.send} className={cn('ml-0.5 h-9 w-9 shrink-0 rounded-full bg-primary text-primary-foreground hover:bg-primary/90 md:ml-1 md:h-7 md:w-7')}>{stopping || (sending && !working) ? <Loader2 className="h-4 w-4 animate-spin" /> : showStop ? <Square className="h-4 w-4 fill-current md:h-3.5 md:w-3.5" /> : <ArrowUp className="h-5 w-5 md:h-4 md:w-4" />}</Button>
     </div>
   </div></div></div>
 }
 
-function SessionSideChat({ messages, contextText, draft, model, modelOptions, liveText, sending, loadingHistory, retryable, onClose, onContextRemove, onDraftChange, onModelChange, onSubmit, onStop, onRetry }: {
+function SessionSideChat({ messages, contextText, draft, model, modelOptions, liveText, sending, loadingHistory, retryable, onClose, onContextRemove, onDraftChange, onModelChange, onSubmit, onStop, onRetry, projectId, returnHref }: {
   messages: SessionSideChatMessage[]
   contextText: string
   draft: string
@@ -1821,6 +1876,8 @@ function SessionSideChat({ messages, contextText, draft, model, modelOptions, li
   onSubmit: () => void
   onStop: () => void
   onRetry: () => void
+  projectId?: string
+  returnHref?: string
 }) {
   const { t } = useI18n()
   const l = t.aiWorkbench
@@ -1838,8 +1895,8 @@ function SessionSideChat({ messages, contextText, draft, model, modelOptions, li
         {!messages.length && !liveText ? <div className="flex flex-1 flex-col items-center justify-center py-20 text-center">{loadingHistory ? <Loader2 className="h-8 w-8 animate-spin text-muted-foreground/70" /> : <MessageSquarePlus className="h-8 w-8 text-muted-foreground/70" />}<h2 className="mt-4 text-base font-semibold">{loadingHistory ? l.loadingSideHistory : l.sideQuestion}</h2><p className="mt-2 max-w-xs text-sm leading-6 text-muted-foreground">{l.sideDescription}</p></div> : null}
         {messages.map((message) => message.role === 'user'
           ? <UserMessage key={message.id} content={message.content} />
-          : <AssistantMessage key={message.id} content={message.content} />)}
-        {sending ? <div className="flex min-w-0 gap-2 text-sm text-muted-foreground">{liveText ? <div className="min-w-0 flex-1"><MarkdownMessage content={liveText} /></div> : <><Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin" />{l.thinking}</>}</div> : null}
+          : <AssistantMessage key={message.id} content={message.content} projectId={projectId} returnHref={returnHref} />)}
+        {sending ? <div className="flex min-w-0 gap-2 text-sm text-muted-foreground">{liveText ? <div className="min-w-0 flex-1"><MarkdownMessage content={liveText} projectId={projectId} returnHref={returnHref} /></div> : <><Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin" />{l.thinking}</>}</div> : null}
         {retryable && !sending ? <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span className="min-w-0 flex-1">{l.sideChatIncomplete}</span>
@@ -1856,10 +1913,7 @@ function SessionSideChat({ messages, contextText, draft, model, modelOptions, li
         <Textarea autoFocus value={draft} disabled={loadingHistory} onChange={(event) => onDraftChange(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); if (canSend) onSubmit() } }} placeholder={l.sidePlaceholder} aria-label={l.sideInput} className="h-24 min-h-24 max-h-24 resize-none overflow-y-auto border-0 !bg-transparent px-1 py-2 text-base md:text-sm leading-6 shadow-none focus-visible:ring-0" />
         <div className="mt-1 flex min-w-0 items-center gap-1">
           <div className="min-w-0 flex-1" />
-          <Select value={model} onValueChange={onModelChange} disabled={sending || loadingHistory}>
-            <SelectTrigger data-slot="ai-workbench-side-chat-model-trigger" aria-label={l.selectModel} className="flex h-9 w-9 items-center justify-center rounded-lg border-0 !bg-transparent px-0 text-xs shadow-none hover:!bg-[var(--input-panel-action-bg-hover)] focus:ring-0 md:w-auto md:max-w-[210px] md:justify-start md:gap-1.5 md:px-2"><BrainCircuit className="h-4 w-4 shrink-0 text-primary" /><SelectValue className="hidden md:block" placeholder={l.selectModel} /></SelectTrigger>
-            <SelectContent align="end">{modelOptions.map((option) => { const value = modelValue(option); return <SelectItem key={value} value={value} disabled={!option.configured || !option.enabled}>{option.providerName} · {option.model}</SelectItem> })}</SelectContent>
-          </Select>
+          <WorkbenchModelSelector sideChat options={modelOptions} value={model} onChange={onModelChange} disabled={sending || loadingHistory} />
           <Button type="button" size="icon" variant="ghost" className={cn('h-9 w-9 shrink-0 rounded-lg hover:bg-[var(--input-panel-action-bg-hover)]', sending ? 'text-foreground' : 'text-primary')} aria-label={sending ? l.stopSideChat : l.sendSideQuestion} onClick={sending ? onStop : onSubmit} disabled={!sending && !canSend}>{sending ? <Square className="h-4 w-4 fill-current" /> : <SendHorizontal className="h-5 w-5" />}</Button>
         </div>
       </div>
@@ -1956,7 +2010,7 @@ function AIWorkbenchContent() {
   const [liveTextBySession, setLiveTextBySession] = useState<Record<string, string>>({})
   const sending = activeSessionId ? sendingSessions.has(activeSessionId) : false
   const stopping = activeSessionId ? stoppingSessions.has(activeSessionId) : false
-  const liveAssistantText = activeSessionId ? liveTextBySession[activeSessionId] || '' : ''
+  const liveAssistantText = activeSessionId ? visibleStreamText(liveTextBySession[activeSessionId] || '') : ''
   const [projectDialog, setProjectDialog] = useState<{ mode: 'create' | 'rename'; project?: AIWorkbenchProject } | null>(null)
   const [projectName, setProjectName] = useState('')
   const [projectSaving, setProjectSaving] = useState(false)
@@ -3366,7 +3420,7 @@ function AIWorkbenchContent() {
     <CompoundComposer composerRef={composerRef} bootstrap={bootstrap} projects={projects} selectedProjectId={selectedProjectId} value={draft} attachments={attachments} assetReferences={assetReferences} onAssetReferencesChange={setAssetReferences} mcpTools={mcpTools} onMCPToolsChange={setMCPTools} goalMode={goalMode} goalRun={session?.goalRun} onGoalModeChange={changeGoalMode} quote={messageQuote} selectedModel={effectiveSelectedModel} queuedMessages={queuedMessages.filter((message) => message.sessionId === activeSessionId)} hasSession={Boolean(activeSessionId)} disabled={composerDisabled} working={working} sending={sendingCurrentSession || stoppingCurrentSession} stopping={stoppingCurrentSession} creating={creating} onChange={setDraft} onQuoteChange={setMessageQuote} onQuoteRemove={() => setMessageQuote(null)} onAttachmentsChange={setAttachments} onProjectChange={setSelectedProjectId} onModelChange={handleModelChange} onQueuedMessageEdit={editQueuedMessage} onQueuedMessageRemove={removeQueuedMessage} onQueuedMessageRetry={retryQueuedMessage} onSubmit={() => void (activeSessionId ? handleSend() : handleCreate())} onStop={() => void handleStop()} />
   </>
   const sideChatVisible = sideChatStateSessionId === activeSessionId
-  const sideChatPanel = <SessionSideChat messages={sideChatVisible ? sideChatMessages : []} contextText={sideChatVisible ? sideChatContextText : ''} draft={sideChatDraft} model={effectiveSideChatModel} modelOptions={modelOptions} liveText={sideChatLiveText} sending={sideChatSending} loadingHistory={sideChatHistoryState === 'loading'} retryable={sideChatVisible && Boolean(sideChatFailedRequest)} onClose={closeSideChat} onContextRemove={() => setSideChatContextText('')} onDraftChange={setSideChatDraft} onModelChange={setSideChatSelectedModel} onSubmit={() => void sendSideChat()} onStop={stopSideChat} onRetry={() => void sendSideChat({ retry: true })} />
+  const sideChatPanel = <SessionSideChat messages={sideChatVisible ? sideChatMessages : []} contextText={sideChatVisible ? sideChatContextText : ''} draft={sideChatDraft} model={effectiveSideChatModel} modelOptions={modelOptions} liveText={sideChatLiveText} sending={sideChatSending} loadingHistory={sideChatHistoryState === 'loading'} retryable={sideChatVisible && Boolean(sideChatFailedRequest)} onClose={closeSideChat} onContextRemove={() => setSideChatContextText('')} onDraftChange={setSideChatDraft} onModelChange={setSideChatSelectedModel} onSubmit={() => void sendSideChat()} onStop={stopSideChat} onRetry={() => void sendSideChat({ retry: true })} projectId={session?.task.projectId || session?.project?.id} returnHref={activeSessionId ? `/ai/workbench?session=${encodeURIComponent(activeSessionId)}` : undefined} />
   const projectSidebar = (mobile: boolean) => {
     const searchActive = search.length > 0 || (mobile ? mobileSearchOpen : searchOpen)
     const closeMobileSidebar = () => {
@@ -3496,7 +3550,7 @@ function AIWorkbenchContent() {
       <div className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-x-1 border-b border-border/70 px-2 md:h-11 md:min-h-0 md:flex-nowrap md:gap-2 md:px-4">
         <div className="flex shrink-0 items-center gap-1">
           <Button type="button" variant="ghost" size="icon" className="h-11 w-11 shrink-0 rounded-lg text-muted-foreground hover:text-foreground lg:hidden" aria-label={l.showSidebar} aria-expanded={mobileSidebarOpen} onClick={() => setMobileSidebarOpen(true)}><PanelLeftOpen className="h-4 w-4" /></Button>
-          <Tooltip><TooltipTrigger asChild><Button type="button" variant="ghost" size="icon" className="hidden h-8 w-8 shrink-0 rounded-lg text-muted-foreground hover:text-foreground lg:inline-flex" aria-label={sidebarCollapsed ? l.showSidebar : l.hideSidebar} aria-expanded={!sidebarCollapsed} onClick={() => { if (!sidebarCollapsed) setSearchOpen(false); setSidebarCollapsed((value) => !value) }}>{sidebarCollapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}</Button></TooltipTrigger><TooltipContent side="bottom">{sidebarCollapsed ? l.showList : l.hideList}</TooltipContent></Tooltip>
+          <Tooltip><TooltipTrigger asChild><Button type="button" variant="ghost" size="icon" className="hidden h-8 w-8 shrink-0 rounded-lg text-muted-foreground hover:text-foreground lg:inline-flex" aria-label={sidebarCollapsed ? l.showSidebar : l.hideSidebar} aria-expanded={!sidebarCollapsed} onClick={() => { if (!sidebarCollapsed) setSearchOpen(false); setSidebarCollapsed((value) => !value) }}>{sidebarCollapsed ? <PanelLeft className="h-4 w-4" /> : <SquarePaddingLeft className="h-4 w-4" />}</Button></TooltipTrigger><TooltipContent side="bottom">{sidebarCollapsed ? l.showList : l.hideList}</TooltipContent></Tooltip>
           <Button type="button" variant="ghost" size="sm" className={cn('hidden h-8 gap-1.5 rounded-lg text-muted-foreground hover:text-foreground animate-in fade-in duration-200 motion-reduce:animate-none md:inline-flex', !sidebarCollapsed && 'lg:hidden')} onClick={() => void requestNewConversation()}><MessageSquarePlus className="h-4 w-4" />{l.newConversation}</Button>
         </div>
         <div className="flex min-w-0 items-center gap-2">
